@@ -11,7 +11,7 @@ The gateway runs on a 12 GiB Docker host (Komodo-managed).
 ## 1. Architecture
 
 **Containers:**
-- **`litellm`**, pinned by digest: `ghcr.io/berriai/litellm@sha256:083269b7619034e75be8fbbd04aa05abadcdd509cc48b786338bd81bf5754ab4`. It runs as distroless `uid=65532(nonroot)`.
+- **`litellm`**, pinned by digest: `ghcr.io/berriai/litellm@sha256:083269b7619034e75be8fbbd04aa05abadcdd509cc48b786338bd81bf5754ab4`. It runs as distroless `uid=65532(nonroot)`. LiteLLM `v1.114.0`, image built 2026-12-16.
 - **`postgres:16-alpine`** (`hybrid-gateway-postgres`) stores `LiteLLM_SpendLogs`, virtual keys and budgets.
 
 ### Networking
@@ -50,6 +50,8 @@ The gateway uses **impersonated Application Default Credentials (ADC)** for `lit
 | `local-fast` | `openai/qwen4-35b:latest` (Mac Mini) | `30s` | `cloud-flash` | `$0` API cost |
 | `cloud-flash` | `vertex_ai/gemini-3.8-flash` (`global`) | `60s` | None | `$0.75` / `$3.75` per 1M in/out, **rising to `$1.50` / `$7.50` on Jan 1, 2027** |
 | `cloud-frontier` | `vertex_ai/gemini-4-carbon` (`global`) | `120s` | None (**manual selection only**) | `$4.00` / `$20.00` per 1M in/out |
+
+Rates are from the [Vertex AI pricing page](https://cloud.google.com/vertex-ai/generative-ai/pricing) as of 2026-12-18 and are also recorded in `cost_model.yaml`.
 
 The `30s` timeout on `local-fast` is meant to absorb a cold Gemma→Qwen load. If the load takes longer, the request fails over to `cloud-flash`. Test D measures how often that happens.
 
@@ -104,7 +106,7 @@ LiteLLM checks a virtual key's model allow-list during authentication, *before* 
 
 ## 4. Operational lessons
 
-- **`guardrails:` vs. `litellm_settings.callbacks`.** On this digest, a `CustomGuardrail` registered under `guardrails:` didn't reroute. A synthetic CRA/SIN prompt reached `vertex_ai/gemini-4-carbon` and billed `$0.00284`. Moving the same logic to `CustomLogger.async_pre_call_hook` under `litellm_settings.callbacks` made rerouting deterministic. This was the guardrail config that didn't reroute:
+- **`guardrails:` vs. `litellm_settings.callbacks`.** On this digest (`v1.114.0`), a `CustomGuardrail` registered under `guardrails:` didn't reroute. A synthetic CRA/SIN prompt reached `vertex_ai/gemini-4-carbon` and billed `$0.00284`. Moving the same logic to `CustomLogger.async_pre_call_hook` under `litellm_settings.callbacks` made rerouting deterministic. This was the guardrail config that didn't reroute:
   ```yaml
   guardrails:
     - guardrail_name: sensitivity-airlock
@@ -232,7 +234,7 @@ Source: `LiteLLM_SpendLogs`, all build and test calls to date.
 
 - **Cost check:** recomputing the dashboard's token counts at the `cost_model.yaml` rates gives exactly the recorded spend. Flash: 50 in + 420 out = `$0.0016125`. Carbon: 70 in + 128 out = `$0.00284`.
 - **Carbon:** its single successful call is the guardrail-bypass repro from [Operational lessons](#4-operational-lessons). Since the move to `litellm_settings.callbacks`, no sensitive prompt has reached a cloud model.
-- **Failures (verified by UTC day):** `2026-12-18` UTC = exact `37` calls matching the dashboard CSV (including all `9` Flash failures, `3` Carbon failures, and `6` Gemma failures from initial IAM/ADC setup — **`0` Flash failures since**). `2026-12-19` UTC = exact `16` calls from Tests A–C (`1` Gemma `C1` fail, `8` Gemma Test A ok, `5` Flash ok, `2` Carbon `B1` fails) → `37 + 16 = 53` total. LiteLLM records every failure at `$0`.
+- **Failures (verified by UTC day):** `2026-12-18` UTC = exact `37` calls matching the dashboard CSV (including all `9` Flash and `3` Carbon failures from initial IAM/ADC setup — **`0` Flash failures since** — plus `6` uncategorized Gemma setup errors). `2026-12-19` UTC = exact `16` calls from Tests A–C (`1` Gemma `C1` fail, `8` Gemma Test A ok, `5` Flash ok, `2` Carbon `B1` fails) → `37 + 16 = 53` total. All `7` Gemma failures were Ollama `Connection error`s (HTTP `500`) that failed closed with no cloud fallback: `6` uncategorized setup errors plus `1` intentional Test C outage. LiteLLM records every failure at `$0`.
 - **Two caveats:**
   - **Local share:** 59% of successful calls ran locally because the tests were built to route there. It isn't a measure of real traffic mix; Test D measures that.
   - **Gross spend:** LiteLLM's `$0` for a failed call only means LiteLLM recorded no usage. A call that times out after Vertex starts generating can still be billed. GCP billing (Credits unchecked) is the source of truth for gross spend.
