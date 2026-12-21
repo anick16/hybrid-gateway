@@ -10,6 +10,8 @@ The gateway runs on a 12 GiB Docker host (Komodo-managed).
 
 ## 1. Architecture
 
+![Hybrid inference gateway: request paths](docs/architecture.svg)
+
 **Containers:**
 - **`litellm`**, pinned by digest: `ghcr.io/berriai/litellm@sha256:083269b7619034e75be8fbbd04aa05abadcdd509cc48b786338bd81bf5754ab4`. It runs as distroless `uid=65532(nonroot)`. LiteLLM `v1.114.0`, image built 2026-12-16.
 - **`postgres:16-alpine`** (`hybrid-gateway-postgres`) stores `LiteLLM_SpendLogs`, virtual keys and budgets.
@@ -143,6 +145,7 @@ LiteLLM checks a virtual key's model allow-list during authentication, *before* 
 | `.env.example` | Environment template |
 | `test-airlock.sh` | End-to-end Tests A–C (`--only a,b,c`, `--non-interactive`, `--debug`) |
 | `tests/test_sensitivity_guardrail.py` | Unit tests for the airlock |
+| `docs/architecture.svg` | Request-path, airlock and failover diagram |
 
 ### Quickstart
 
