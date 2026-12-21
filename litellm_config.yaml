@@ -1,0 +1,65 @@
+model_list:
+  - model_name: local-doc-analyst
+    litellm_params:
+      model: openai/gemma4:12b-mlx
+      api_base: os.environ/OLLAMA_API_BASE
+      api_key: ollama
+      timeout: 120
+    model_info:
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  - model_name: local-fast
+    litellm_params:
+      model: openai/qwen4-35b:latest
+      api_base: os.environ/OLLAMA_API_BASE
+      api_key: ollama
+      timeout: 30
+    model_info:
+      input_cost_per_token: 0.0
+      output_cost_per_token: 0.0
+
+  - model_name: cloud-flash
+    litellm_params:
+      model: vertex_ai/gemini-3.8-flash
+      vertex_project: os.environ/VERTEXAI_PROJECT
+      vertex_location: global
+      timeout: 60
+    model_info:
+      input_cost_per_token: 0.00000075   # $0.75 / 1M through Dec 31, 2026
+      output_cost_per_token: 0.00000375  # $3.75 / 1M through Dec 31, 2026
+
+  - model_name: cloud-frontier
+    litellm_params:
+      model: vertex_ai/gemini-4-carbon
+      vertex_project: os.environ/VERTEXAI_PROJECT
+      vertex_location: global
+      timeout: 120
+    model_info:
+      input_cost_per_token: 0.000004     # $4.00 / 1M
+      output_cost_per_token: 0.00002     # $20.00 / 1M
+
+router_settings:
+  routing_strategy: simple-shuffle
+  num_retries: 0
+  # local-doc-analyst omitted intentionally -> fails closed on outage
+  fallbacks:
+    - local-fast: ["cloud-flash"]
+
+#guardrails:
+#  - guardrail_name: sensitivity-airlock
+#    litellm_params:
+#      guardrail: sensitivity_guardrail.SensitivityGuardrail
+#      mode: "pre_call"
+#      default_on: true
+#      on_sensitive_data: "route"
+#      sensitive_data_route_to_model: "local-doc-analyst"
+#      sticky_session_routing: true
+litellm_settings:
+  callbacks: sensitivity_guardrail.proxy_handler_instance
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_model_in_db: false
+  disable_spend_logs: false

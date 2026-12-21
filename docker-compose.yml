@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: hybrid-gateway-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - gateway-internal
+
+  litellm:
+    image: ghcr.io/berriai/litellm@sha256:083269b7619034e75be8fbbd04aa05abadcdd509cc48b786338bd81bf5754ab4
+    container_name: litellm
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:4000:4000"
+    env_file:
+      - .env
+    environment:
+      GOOGLE_APPLICATION_CREDENTIALS: /app/adc/application_default_credentials.json
+    volumes:
+      - ./litellm_config.yaml:/app/config.yaml:ro
+      - ./sensitivity_guardrail.py:/app/sensitivity_guardrail.py:ro
+      - ./cost_model.yaml:/app/cost_model.yaml:ro
+      - ${ADC_HOST_PATH}:/app/adc/application_default_credentials.json:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    networks:
+      - gateway-internal
+      - open-webui_default
+
+networks:
+  gateway-internal:
+    driver: bridge
+  open-webui_default:
+    external: true

@@ -1,0 +1,28 @@
+effective_date: "2026-12-18"
+currency: "USD"
+
+cloud_vertex_global_rates_per_1m:
+  gemini-3.8-flash:
+    through_2026_12_31:
+      input: 0.75
+      output: 3.75
+    from_2027_01_01:
+      input: 1.50
+      output: 7.50
+  gemini-4-hydrogen:
+    input: 1.50
+    output: 7.50
+  gemini-4-carbon:
+    input: 4.00
+    output: 20.00
+
+local_hardware_amortization:
+  device: "Mac Mini M4 Pro (24 GB)"
+  # Replace with your actual landed cost & Ontario hydro rate for the final write-up
+  purchase_price_usd: 1399.00
+  amortization_months: 36
+  monthly_hardware_usd: 38.86
+  idle_watts: 7
+  active_inference_watts: 45
+  electricity_rate_cad_per_kwh: 0.12
+  cad_to_usd: 0.72
