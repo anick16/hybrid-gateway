@@ -30,6 +30,10 @@ services:
       - .env
     environment:
       GOOGLE_APPLICATION_CREDENTIALS: /app/adc/application_default_credentials.json
+      LITELLM_OTEL_V2: "true"
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-lgtm:4318
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      OTEL_SERVICE_NAME: litellm
     volumes:
       - ./litellm_config.yaml:/app/config.yaml:ro
       - ./sensitivity_guardrail.py:/app/sensitivity_guardrail.py:ro
@@ -39,6 +43,20 @@ services:
     networks:
       - gateway-internal
       - open-webui_default
+
+  otel-lgtm:
+    image: grafana/otel-lgtm:0.43.0
+    container_name: hybrid-gateway-otel-lgtm
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3002:3000"
+    volumes:
+      - otel-lgtm-data:/data
+    networks:
+      - gateway-internal
+
+volumes:
+  otel-lgtm-data:
 
 networks:
   gateway-internal:

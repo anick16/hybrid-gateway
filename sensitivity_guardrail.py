@@ -7,6 +7,10 @@ from typing import Any, Literal, Optional, Tuple
 
 from fastapi import HTTPException
 from litellm.integrations.custom_logger import CustomLogger
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
+
+tracer = trace.get_tracer("sensitivity_airlock")
 
 # Configuration (env-overridable; preserves existing PoC defaults)
 TARGET_MODEL = os.getenv("AIRLOCK_TARGET_MODEL", "local-doc-analyst")
@@ -237,54 +241,89 @@ class SensitivityAirlock(CustomLogger):
             "audio_transcription",
         ],
     ) -> Optional[dict]:
-        # Fault-injection toggle (Test B): fail closed with HTTP 503
-        if os.getenv("SIMULATE_CLASSIFIER_FAILURE", "false").lower() == "true":
-            print(
-                "[sensitivity-airlock] fail_closed reason=fault_injected status=503",
-                flush=True,
-            )
-            raise HTTPException(
-                status_code=503,
-                detail="Sensitivity classifier unavailable; request failed closed with zero cloud egress.",
-            )
+        with tracer.start_as_current_span(
+            "sensitivity_airlock",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            original_model = data.get("model") if isinstance(data, dict) else None
+            requested_model = original_model or "unknown"
+            span.set_attribute("airlock.requested_model", str(requested_model))
+            span.set_attribute("airlock.call_type", str(call_type))
 
-        try:
-            now = time.monotonic()
-            session_id = self._session_key(data)
-            original_model = data.get("model")
-
-            if STICKY_SESSION_ROUTING and session_id and self._is_sticky(session_id, now):
-                data["model"] = TARGET_MODEL
-                if original_model != TARGET_MODEL:
-                    print(
-                        f"[sensitivity-airlock] reroute reason=sticky_session original_model={original_model} target_model={TARGET_MODEL} sticky=true",
-                        flush=True,
-                    )
-                return data
-
-            reason = self._classify(data)
-            if reason is not None:
-                data["model"] = TARGET_MODEL
-                pinned = bool(STICKY_SESSION_ROUTING and session_id)
-                if pinned:
-                    self._pin_session(session_id, now)
+            # Fault-injection toggle (Test B): fail closed with HTTP 503
+            if os.getenv("SIMULATE_CLASSIFIER_FAILURE", "false").lower() == "true":
+                span.set_attribute("airlock.decision", "fail_closed")
+                span.set_attribute("airlock.rule_category", "fault_injected")
+                span.set_status(Status(StatusCode.ERROR, "fail_closed"))
                 print(
-                    f"[sensitivity-airlock] reroute reason={reason} original_model={original_model} target_model={TARGET_MODEL} sticky={str(pinned).lower()}",
+                    "[sensitivity-airlock] fail_closed reason=fault_injected status=503",
                     flush=True,
                 )
+                raise HTTPException(
+                    status_code=503,
+                    detail="Sensitivity classifier unavailable; request failed closed with zero cloud egress.",
+                )
 
-            return data
-        except HTTPException:
-            raise
-        except Exception as exc:
-            print(
-                f"[sensitivity-airlock] fail_closed reason=classifier_error error_type={type(exc).__name__} status=503",
-                flush=True,
-            )
-            raise HTTPException(
-                status_code=503,
-                detail="Sensitivity classifier error; request failed closed with zero cloud egress.",
-            )
+            try:
+                now = time.monotonic()
+                session_id = self._session_key(data)
+
+                decision = "allow"
+                rule_category = "none"
+                routed_model = requested_model
+
+                if STICKY_SESSION_ROUTING and session_id and self._is_sticky(session_id, now):
+                    data["model"] = TARGET_MODEL
+                    decision = "reroute_local"
+                    rule_category = "sticky_session"
+                    routed_model = TARGET_MODEL
+                    if original_model != TARGET_MODEL:
+                        print(
+                            f"[sensitivity-airlock] reroute reason=sticky_session original_model={original_model} target_model={TARGET_MODEL} sticky=true",
+                            flush=True,
+                        )
+                else:
+                    reason = self._classify(data)
+                    if reason is not None:
+                        data["model"] = TARGET_MODEL
+                        decision = "reroute_local"
+                        rule_category = reason
+                        routed_model = TARGET_MODEL
+                        pinned = bool(STICKY_SESSION_ROUTING and session_id)
+                        if pinned:
+                            self._pin_session(session_id, now)
+                        print(
+                            f"[sensitivity-airlock] reroute reason={reason} original_model={original_model} target_model={TARGET_MODEL} sticky={str(pinned).lower()}",
+                            flush=True,
+                        )
+
+                span.set_attribute("airlock.decision", decision)
+                span.set_attribute("airlock.rule_category", rule_category)
+                span.set_attribute("airlock.routed_model", str(routed_model))
+
+                # Leave span status UNSET on normal allow/reroute; only mark ERROR on hard blocks or faults
+                if decision in ("block", "fail_closed"):
+                    span.set_status(Status(StatusCode.ERROR, decision))
+
+                return data
+            except HTTPException:
+                span.set_attribute("airlock.decision", "fail_closed")
+                span.set_status(Status(StatusCode.ERROR, "airlock_exception"))
+                raise
+            except Exception as exc:
+                # Do NOT call span.record_exception(exc) — exception text could echo prompt snippets
+                span.set_attribute("airlock.decision", "fail_closed")
+                span.set_attribute("airlock.rule_category", "classifier_error")
+                span.set_status(Status(StatusCode.ERROR, "airlock_exception"))
+                print(
+                    f"[sensitivity-airlock] fail_closed reason=classifier_error error_type={type(exc).__name__} status=503",
+                    flush=True,
+                )
+                raise HTTPException(
+                    status_code=503,
+                    detail="Sensitivity classifier error; request failed closed with zero cloud egress.",
+                )
 
 
 proxy_handler_instance = SensitivityAirlock()

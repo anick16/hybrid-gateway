@@ -39,6 +39,48 @@ if "litellm.integrations.custom_logger" not in sys.modules:
         sys.modules["litellm.integrations"] = integrations_mod
         sys.modules["litellm.integrations.custom_logger"] = custom_logger_mod
 
+if "opentelemetry.trace" not in sys.modules:
+    try:
+        import opentelemetry.trace  # noqa: F401
+    except ImportError:
+        from contextlib import contextmanager
+        from enum import Enum
+
+        otel_mod = types.ModuleType("opentelemetry")
+        trace_mod = types.ModuleType("opentelemetry.trace")
+
+        class StatusCode(Enum):
+            UNSET = 0
+            OK = 1
+            ERROR = 2
+
+        class Status:
+            def __init__(self, status_code, description=None):
+                self.status_code = status_code
+                self.description = description
+
+        class _NoopSpan:
+            def set_attribute(self, key, value):
+                pass
+
+            def set_status(self, status):
+                pass
+
+            def record_exception(self, exc):
+                pass
+
+        class _NoopTracer:
+            @contextmanager
+            def start_as_current_span(self, *args, **kwargs):
+                yield _NoopSpan()
+
+        trace_mod.StatusCode = StatusCode
+        trace_mod.Status = Status
+        trace_mod.get_tracer = lambda _name: _NoopTracer()
+        otel_mod.trace = trace_mod
+        sys.modules["opentelemetry"] = otel_mod
+        sys.modules["opentelemetry.trace"] = trace_mod
+
 MODULE_PATH = pathlib.Path(__file__).resolve().parent.parent / "sensitivity_guardrail.py"
 SPEC = importlib.util.spec_from_file_location("sensitivity_guardrail", MODULE_PATH)
 sg = importlib.util.module_from_spec(SPEC)
@@ -359,3 +401,187 @@ def test_audit_logs_do_not_leak_pii(capsys):
     assert secret_phrase not in captured.out
     assert "sess-secret-id" not in captured.out
     assert "reason=sin_luhn" in captured.out
+
+
+class _RecordingSpan:
+    def __init__(self, name: str, kwargs: dict):
+        self.name = name
+        self.kwargs = kwargs
+        self.attributes: dict = {}
+        self.status = None
+        self.recorded_exceptions: list = []
+        self.closed = False
+
+    def set_attribute(self, key, value):
+        self.attributes[key] = value
+
+    def set_status(self, status):
+        self.status = status
+
+    def record_exception(self, exc):
+        self.recorded_exceptions.append(exc)
+
+
+class _RecordingTracer:
+    def __init__(self):
+        self.spans: list[_RecordingSpan] = []
+
+    def start_as_current_span(self, name, **kwargs):
+        span = _RecordingSpan(name, kwargs)
+        self.spans.append(span)
+
+        class _Ctx:
+            def __enter__(self_inner):
+                return span
+
+            def __exit__(self_inner, exc_type, exc, tb):
+                span.closed = True
+                return False
+
+        return _Ctx()
+
+
+def test_otel_span_allow_path(monkeypatch):
+    fake_tracer = _RecordingTracer()
+    monkeypatch.setattr(sg, "tracer", fake_tracer)
+
+    data = {
+        "model": "cloud-frontier",
+        "messages": [{"role": "user", "content": "Explain TCP slow start"}],
+    }
+    assert _run_hook(data, call_type="completion")["model"] == "cloud-frontier"
+
+    assert len(fake_tracer.spans) == 1
+    span = fake_tracer.spans[0]
+    assert span.name == "sensitivity_airlock"
+    assert span.kwargs.get("record_exception") is False
+    assert span.kwargs.get("set_status_on_exception") is False
+    assert span.attributes == {
+        "airlock.requested_model": "cloud-frontier",
+        "airlock.call_type": "completion",
+        "airlock.decision": "allow",
+        "airlock.rule_category": "none",
+        "airlock.routed_model": "cloud-frontier",
+    }
+    assert span.status is None
+    assert span.closed is True
+    assert span.recorded_exceptions == []
+
+
+def test_otel_span_sensitive_reroute_no_pii(monkeypatch):
+    fake_tracer = _RecordingTracer()
+    monkeypatch.setattr(sg, "tracer", fake_tracer)
+
+    secret_sin = "046-454-286"
+    secret_phrase = "unique-sensitive-note-xyz"
+    secret_session = "sess-secret-id"
+    data = {
+        "model": "cloud-frontier",
+        "metadata": {"session_id": secret_session},
+        "messages": [{"role": "user", "content": f"{secret_phrase} {secret_sin}"}],
+    }
+    assert _run_hook(data)["model"] == "local-doc-analyst"
+
+    span = fake_tracer.spans[0]
+    assert span.attributes == {
+        "airlock.requested_model": "cloud-frontier",
+        "airlock.call_type": "completion",
+        "airlock.decision": "reroute_local",
+        "airlock.rule_category": "sin_luhn",
+        "airlock.routed_model": "local-doc-analyst",
+    }
+    assert span.status is None
+    assert span.closed is True
+    serialized = repr(span.attributes)
+    assert secret_sin not in serialized
+    assert secret_phrase not in serialized
+    assert secret_session not in serialized
+
+
+def test_otel_span_sticky_session_reroute(monkeypatch):
+    fake_tracer = _RecordingTracer()
+    monkeypatch.setattr(sg, "tracer", fake_tracer)
+
+    session_id = "sess-sticky-otel"
+    _run_hook(
+        {
+            "model": "cloud-frontier",
+            "metadata": {"session_id": session_id},
+            "messages": [{"role": "user", "content": "Check my NOA"}],
+        }
+    )
+    _run_hook(
+        {
+            "model": "cloud-frontier",
+            "metadata": {"session_id": session_id},
+            "messages": [{"role": "user", "content": "Summarize paragraph two."}],
+        }
+    )
+
+    assert len(fake_tracer.spans) == 2
+    span = fake_tracer.spans[1]
+    assert span.attributes == {
+        "airlock.requested_model": "cloud-frontier",
+        "airlock.call_type": "completion",
+        "airlock.decision": "reroute_local",
+        "airlock.rule_category": "sticky_session",
+        "airlock.routed_model": "local-doc-analyst",
+    }
+    assert span.status is None
+    assert span.closed is True
+    assert session_id not in repr(span.attributes)
+
+
+def test_otel_span_fault_injection_fail_closed(monkeypatch):
+    fake_tracer = _RecordingTracer()
+    monkeypatch.setattr(sg, "tracer", fake_tracer)
+    monkeypatch.setenv("SIMULATE_CLASSIFIER_FAILURE", "true")
+
+    with pytest.raises(HTTPException) as exc_info:
+        _run_hook(
+            {
+                "model": "cloud-frontier",
+                "messages": [{"role": "user", "content": "Hello"}],
+            }
+        )
+    assert exc_info.value.status_code == 503
+
+    assert len(fake_tracer.spans) == 1
+    span = fake_tracer.spans[0]
+    assert span.attributes["airlock.decision"] == "fail_closed"
+    assert span.attributes["airlock.rule_category"] == "fault_injected"
+    assert span.status is not None
+    assert span.status.status_code == sg.StatusCode.ERROR
+    assert span.recorded_exceptions == []
+    assert span.closed is True
+
+
+def test_otel_span_classifier_exception_fail_closed_no_pii(monkeypatch):
+    fake_tracer = _RecordingTracer()
+    monkeypatch.setattr(sg, "tracer", fake_tracer)
+
+    def boom(_data):
+        raise RuntimeError("boom 046-454-286 secret-text")
+
+    monkeypatch.setattr(sg.proxy_handler_instance, "_inspect_payload", boom)
+    with pytest.raises(HTTPException) as exc_info:
+        _run_hook(
+            {
+                "model": "cloud-frontier",
+                "messages": [{"role": "user", "content": "Hello"}],
+            }
+        )
+    assert exc_info.value.status_code == 503
+
+    assert len(fake_tracer.spans) == 1
+    span = fake_tracer.spans[0]
+    assert span.attributes["airlock.decision"] == "fail_closed"
+    assert span.attributes["airlock.rule_category"] == "classifier_error"
+    assert span.status is not None
+    assert span.status.status_code == sg.StatusCode.ERROR
+    assert span.status.description == "airlock_exception"
+    assert span.recorded_exceptions == []
+    assert span.closed is True
+    serialized = repr(span.attributes) + repr(span.status.description)
+    assert "046-454-286" not in serialized
+    assert "secret-text" not in serialized
