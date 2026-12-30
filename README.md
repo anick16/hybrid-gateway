@@ -1,10 +1,10 @@
 # Hybrid Inference Gateway (PoC 3)
 
-A two-container LLM gateway that routes requests between a local Mac Mini M4 Pro (24 GB, Ollama) and Google Cloud Vertex AI (`global` endpoint). A deterministic airlock inspects every request before routing and keeps Canadian tax and identity data (SINs, CRA Business Numbers, tax-form references) on local hardware. Spend is tracked in Postgres. The gateway holds no service-account keys.
+A three-container LLM gateway that routes requests between a local Mac Mini M4 Pro (24 GB, Ollama) and Google Cloud Vertex AI (`global` endpoint), with OpenTelemetry v2 tracing to Grafana Tempo. A deterministic airlock inspects every request before routing and keeps Canadian tax and identity data (SINs, CRA Business Numbers, tax-form references) on local hardware. Spend is tracked in Postgres. The gateway holds no service-account keys.
 
 The gateway runs on a 12 GiB Docker host (Komodo-managed).
 
-**Out of scope (PoC 4):** FastAPI wrapper, FOCUS 1.5 cost engine, Prometheus/Grafana/OpenCost, ML/DLP classifier, shared Redis session store.
+**Out of scope:** FastAPI wrapper, FOCUS 1.5 cost engine, OpenCost, ML/DLP classifier, shared Redis session store.
 
 ---
 
@@ -15,13 +15,16 @@ The gateway runs on a 12 GiB Docker host (Komodo-managed).
 **Containers:**
 - **`litellm`**, pinned by digest: `ghcr.io/berriai/litellm@sha256:083269b7619034e75be8fbbd04aa05abadcdd509cc48b786338bd81bf5754ab4`. It runs as distroless `uid=65532(nonroot)`. LiteLLM `v1.114.0`, image built 2026-12-16.
 - **`postgres:16-alpine`** (`hybrid-gateway-postgres`) stores `LiteLLM_SpendLogs`, virtual keys and budgets.
+- **`grafana/otel-lgtm:0.43.0`** (`hybrid-gateway-otel-lgtm`, `mem_limit: 3g`) collects OpenTelemetry v2 traces, metrics and logs, serving Grafana Tempo locally.
 
 ### Networking
 
 | Path | Endpoint | Purpose |
 | :--- | :--- | :--- |
 | Host binding | `127.0.0.1:4000:4000` | Keeps LiteLLM off LAN interfaces |
+| Grafana UI | `127.0.0.1:3002:3000` | Local observability UI (Tempo, Loki, Mimir) |
 | Docker network | `http://litellm:4000/v1` | Open WebUI, over the external `open-webui_default` network |
+| Telemetry export | `http://otel-lgtm:4318` | OTLP/HTTP (`http/protobuf`) over `gateway-internal` |
 | Reverse proxy (TLS) | `https://<GATEWAY_FQDN>` | Caddy internal TLS (`flush_interval -1` for streaming) with Pi-hole DNS (`<DNS_IP>`), for VS Code Continue and the `/ui` dashboard |
 | Local inference | `http://<OLLAMA_HOST>:11434/v1` | Ollama on the Mac Mini, over the LAN |
 
@@ -49,13 +52,13 @@ The gateway uses **impersonated Application Default Credentials (ADC)** for `lit
 | Alias | Backend | Timeout | Fallback | Price (as of 2026-12-18) |
 | :--- | :--- | :--- | :--- | :--- |
 | `local-doc-analyst` | `openai/gemma4:12b-mlx` (Mac Mini) | `120s` | **None (fails closed).** An outage returns an error with zero cloud egress (HTTP `500` observed in Test C) | `$0` API cost (hardware and hydro amortized in `cost_model.yaml`) |
-| `local-fast` | `openai/qwen4-35b:latest` (Mac Mini) | `30s` | `cloud-flash` | `$0` API cost |
+| `local-fast` | `openai/qwen4-35b:latest` (Mac Mini) | `stream_ttft_timeout: 8s` / `timeout: 120s` | `cloud-flash` | `$0` API cost |
 | `cloud-flash` | `vertex_ai/gemini-3.8-flash` (`global`) | `60s` | None | `$0.75` / `$3.75` per 1M in/out, **rising to `$1.50` / `$7.50` on Jan 1, 2027** |
 | `cloud-frontier` | `vertex_ai/gemini-4-carbon` (`global`) | `120s` | None (**manual selection only**) | `$4.00` / `$20.00` per 1M in/out |
 
 Rates are from the [Vertex AI pricing page](https://cloud.google.com/vertex-ai/generative-ai/pricing) as of 2026-12-18 and are also recorded in `cost_model.yaml`.
 
-The `30s` timeout on `local-fast` is meant to absorb a cold Gemma→Qwen load. If the load takes longer, the request fails over to `cloud-flash`. Test D measures how often that happens.
+Non-streaming `local-fast` requests use `timeout: 120s`, which absorbs a cold Gemma→Qwen load (~`16.4s`). Streaming requests use `stream_ttft_timeout: 8s`, trading cloud fallback cost for faster time-to-first-token when a cold swap exceeds `8s`; raise `stream_ttft_timeout` above `20s` to keep those calls local.
 
 ### Spend and client controls
 
@@ -100,6 +103,17 @@ The airlock's own log lines are PII-free. They carry only `reason`, `original_mo
 - Verified in Postgres (`SELECT left(messages::text, 120), left(response::text, 120) FROM "LiteLLM_SpendLogs" ...`): returned `{}` / `{}` (empty JSON objects) — no prompt or response text is persisted when `store_prompts_in_spend_logs` is disabled.
 - Open WebUI stores full chat history in its own database. That's outside this gateway's control.
 
+### Observability (OpenTelemetry v2 & Grafana Tempo)
+
+LiteLLM exports traces over OTLP/HTTP (`http/protobuf`) to `http://otel-lgtm:4318` on `gateway-internal` with:
+- **`LITELLM_OTEL_V2=true`**, **`OTEL_SERVICE_NAME=litellm`**, and **`OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT=no_content`** in `docker-compose.yml`.
+- **`turn_off_message_logging: true`** and **`request_correlation_in_logs: true`** in `litellm_config.yaml`.
+- **Custom `sensitivity_airlock` span** in `SensitivityAirlock.async_pre_call_hook` (`record_exception=False`, `set_status_on_exception=False`, `Status: UNSET` on normal allow/reroute paths). The hook sets five low-cardinality attributes (`airlock.requested_model`, `airlock.routed_model`, `airlock.decision`, `airlock.rule_category`, `airlock.call_type`); LiteLLM's own OTel instrumentation appends `gen_ai.request.model`, `litellm.api_key.hash`, and `litellm.metadata.user_api_key_user_id`.
+- **Filter polling noise in Tempo** with TraceQL:
+  ```traceql
+  { resource.service.name = "litellm" && name = "sensitivity_airlock" }
+  ```
+
 ### Interaction with key allow-lists
 
 LiteLLM checks a virtual key's model allow-list during authentication, *before* `async_pre_call_hook` runs. A `vscode-continue` request that the airlock reroutes is therefore served by `local-doc-analyst`, even though that alias isn't on the key's allow-list. This is deliberate: the airlock must always be able to force a request local. The trade-off is that the airlock can override key ACLs, so changes to the airlock need the same review as changes to the ACLs. Test A6 in `test-airlock.sh` verifies this path.
@@ -138,7 +152,7 @@ LiteLLM checks a virtual key's model allow-list during authentication, *before* 
 
 | File | Purpose |
 | :--- | :--- |
-| `docker-compose.yml` | `litellm` and `postgres` services, the ADC mount, and networks |
+| `docker-compose.yml` | `litellm`, `postgres`, and `otel-lgtm` (`mem_limit: 3g`) services, the ADC mount, OTel v2 env vars, and networks |
 | `litellm_config.yaml` | Model aliases, fallbacks and callback registration |
 | `sensitivity_guardrail.py` | The airlock (`SensitivityAirlock`) |
 | `cost_model.yaml` | Declarative rate card: Vertex rates with date cutoffs, plus Mac Mini amortization and hydro |
@@ -215,7 +229,8 @@ The airlock lets an organization use cheap global endpoints for general work whi
   - `math.sin(0)` and SQL alias `t1` stayed on `cloud-flash`.
 - [x] **Test B (classifier failure):** `SIMULATE_CLASSIFIER_FAILURE=true` returned HTTP `503` with zero Vertex calls. It recovered to `200` once reverted.
 - [x] **Test C (local outage):** with Ollama stopped, `local-doc-analyst` failed closed (HTTP `500`, zero cloud egress). `local-fast` failed over to `gemini-3.8-flash`.
-- [x] **Unit tests:** `pytest -v tests/test_sensitivity_guardrail.py` passed 34 of 34. They cover Luhn SINs, CRA BNs, coding false positives, multimodal/tool-call/non-chat payloads, TTL/LRU sticky sessions, fail-closed errors and PII-free logs.
+- [x] **Unit tests:** `pytest -v tests/test_sensitivity_guardrail.py` passed 39 of 39. They cover Luhn SINs, CRA BNs, coding false positives, multimodal/tool-call/non-chat payloads, TTL/LRU sticky sessions, fail-closed errors, PII-free logs, and the 5 OpenTelemetry `sensitivity_airlock` span tests.
+- [x] **OpenTelemetry v2 & Grafana Tempo:** verified live trace `a54d0a5b...` via TraceQL (`{ resource.service.name = "litellm" && name = "sensitivity_airlock" }`) showing `sensitivity_airlock` completing in `240.03µs` (`Kind: internal`, `Status: unset`, `airlock.decision=reroute_local`, `airlock.rule_category=sin_luhn`, `airlock.routed_model=local-doc-analyst`).
 - [x] **Spend reconciliation:** all 53 calls in `LiteLLM_SpendLogs` reconciled, for `$0.005608` of cloud spend in total.
 - [x] **Test A6:** verified (`vscode-continue` virtual key rerouted to `local-doc-analyst` in `1,537 ms` at `$0.00`, `airlock=sin_luhn`; `./test-airlock.sh --only a` passed 6 of 6, 0 failed, 0 skipped).
 - [x] **`ollama ps` CONTEXT check:** `gemma4:12b-mlx` loaded at `7.8 GB`, `100% GPU` (`mlx`), `32768` context, `7 hours from now`.

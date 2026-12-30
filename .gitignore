@@ -5,3 +5,4 @@ __pycache__/
 README.internal.md
 NOTES.md
 .DS_Store
+docs/architecture.png

@@ -57,6 +57,8 @@ router_settings:
 #      sensitive_data_route_to_model: "local-doc-analyst"
 #      sticky_session_routing: true
 litellm_settings:
+  turn_off_message_logging: true
+  request_correlation_in_logs: true
   callbacks:
     - otel
     - sensitivity_guardrail.proxy_handler_instance
